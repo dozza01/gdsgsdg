@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TrafPilot CRM UI+ (с ИИ-переводом)
 // @namespace    KeyDESK
-// @version      3.4.0
+// @version      3.4.1
 // @description  Темы, маркеры, напоминания, часы, статистика + встроенный TransDesk (перевод, ИИ-ответы, настраиваемые горячие клавиши)
 // @match        *://chat.telegram-agents.ru/*
 // @match        *://*.telegram-agents.work/*
@@ -23,6 +23,9 @@
 
 (function () {
   'use strict';
+  // DeskHub/Tampermonkey могут запустить скрипт повторно (кнопка ▶, переключатель): второй экземпляр дублировал бы хоткеи и клики
+  if (window.__tpUiLoaded) { try { console.warn('[TP] уже запущен, повторный запуск пропущен'); } catch (e) {} return; }
+  window.__tpUiLoaded = '3.4.1';
 
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const API = 'https://backend.telegram-agents.work';
@@ -1185,25 +1188,43 @@ html[data-tp-theme] svg[data-tpt="in"] path{fill:var(--tp-in)!important}
     return { replies: x.replies, chats: Object.keys(x.chats).length, avg: x.n ? x.sum / x.n : null, max: x.n ? x.max : null, overdue: lastOverdue };
   }
 
-  let trkChat = '', trkSince = 0;
+  let trkChat = null, trkReady = false, trkCount = -1, trkStable = 0;
+  const trkDbg = { out: 0, counted: 0, old: 0, wait: 0 };
   function trackReplies() {
     const cid = chatId();
-    if (cid !== trkChat) { trkChat = cid; trkSince = Date.now(); }
+    const all = $$('[data-message-bubble]');
+    if (cid !== trkChat) {
+      trkChat = cid; trkReady = false; trkCount = -1; trkStable = Date.now();
+      setTimeout(tick, 1500); setTimeout(tick, 3200);
+    }
+    // чат считается "загруженным", когда число сообщений перестало расти; всё, что было до этого, это история
+    if (!trkReady) {
+      if (all.length !== trkCount) { trkCount = all.length; trkStable = Date.now(); }
+      else if (Date.now() - trkStable > 1200) trkReady = true;
+    }
+    trkDbg.out = $$('[data-message-bubble].tp-out').length;
     const list = $$('[data-message-bubble].tp-out:not([data-tps])');
     if (!list.length) return;
-    const settled = Date.now() - trkSince > 2500; // пока чат только открылся, старые сообщения не считаем
-    const all = $$('[data-message-bubble]');
+    const now = new Date();
+    const nowMin = now.getHours() * 60 + now.getMinutes();
     let x = null;
     list.forEach(b => {
+      let t = bubbleTime(b);
+      if (trkReady && t === null) {
+        // у только что отправленного сообщения метка времени может появиться позже: ждём до 8 секунд
+        if (!b.dataset.tpw) b.dataset.tpw = String(Date.now());
+        if (Date.now() - +b.dataset.tpw < 8000) { trkDbg.wait++; return; }
+        t = nowMin;
+      }
       b.dataset.tps = '1';
-      const t = bubbleTime(b);
       const key = cid + '|' + t + '|' + (b.textContent || '').slice(0, 40);
       x = x || statsLoad();
       if (x.seen.includes(key)) return;
       x.seen.push(key); if (x.seen.length > 800) x.seen.shift();
       const idx = all.indexOf(b);
-      if (!settled || t === null || idx < all.length - 3) return; // новый ответ всегда внизу чата
-      x.replies++; x.chats[cid] = 1;
+      if (!trkReady || t === null) return;
+      if (idx < all.length - 5) { trkDbg.old++; return; } // новый ответ всегда внизу чата
+      x.replies++; x.chats[cid] = 1; trkDbg.counted++;
       let prev = null;
       for (let k = idx - 1; k >= 0; k--) { if (!all[k].classList.contains('tp-out')) { prev = all[k]; break; } }
       const pt = prev ? bubbleTime(prev) : null;
@@ -1663,6 +1684,7 @@ html[data-tp-theme] svg[data-tpt="in"] path{fill:var(--tp-in)!important}
         <div><b>${st0.overdue}</b><span>просрочено</span></div>
       </div>
       <div class="tp-note">Считаются исходящие сообщения, появившиеся в открытых чатах. (Alt+S для всплывающего итога)</div>
+      <div class="tp-note" style="opacity:.6">Диагностика: исходящих в чате ${trkDbg.out}, учтено ${trkDbg.counted}, пропущено как старые ${trkDbg.old}${Object.keys(stepErr).length ? ', ошибки: ' + esc(Object.keys(stepErr).map(k => k + ' (' + stepErr[k] + ')').join('; ')) : ''}</div>
       <h4>Тема оформления</h4>`;
 
     const th = document.createElement('div');
@@ -1929,25 +1951,32 @@ html[data-tp-theme] svg[data-tpt="in"] path{fill:var(--tp-in)!important}
   }
 
   // ================= ЗАПУСК =================
+  const stepErr = {};
+  function safe(name, fn) {
+    try { fn(); } catch (e) {
+      if (!stepErr[name]) { try { console.error('[TP] ошибка в шаге ' + name, e); } catch (x) {} }
+      stepErr[name] = String(e && e.message || e).slice(0, 80);
+    }
+  }
   function tick() {
     if (!document.body) return;
-    build();
-    applySettings();
-    injectUIButtons();
-    injectMkBar();
-    renderMkBar();
-    injectIdBtn();
-    attachTips();
-    updateHud();
-    updateTitle();
-    updateRows();
-    renderTags();
-    updateTodayBtn();
-    classifyBubbles();
-    updateClocks();
-    updateRemBadge();
-    trackReplies();
-    injectMessageActions(); // <-- Интеграция кнопок перевода/ИИ
+    safe('build', build);
+    safe('applySettings', applySettings);
+    safe('injectUIButtons', injectUIButtons);
+    safe('injectMkBar', injectMkBar);
+    safe('renderMkBar', renderMkBar);
+    safe('injectIdBtn', injectIdBtn);
+    safe('attachTips', attachTips);
+    safe('updateHud', updateHud);
+    safe('updateTitle', updateTitle);
+    safe('updateRows', updateRows);
+    safe('renderTags', renderTags);
+    safe('updateTodayBtn', updateTodayBtn);
+    safe('classifyBubbles', classifyBubbles);
+    safe('updateClocks', updateClocks);
+    safe('updateRemBadge', updateRemBadge);
+    safe('trackReplies', trackReplies);
+    safe('injectMessageActions', injectMessageActions);
   }
   let sched = 0;
   const start = () => {
@@ -1974,7 +2003,7 @@ html[data-tp-theme] svg[data-tpt="in"] path{fill:var(--tp-in)!important}
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden && Date.now() - lastPull > 30000) syncAll();
     });
-    info('v3.4.0 запущен (с ИИ-переводом), синхронизация:', SYNC_ON ? 'включена' : 'ВЫКЛЮЧЕНА');
+    info('v3.4.1 запущен (с ИИ-переводом), синхронизация:', SYNC_ON ? 'включена' : 'ВЫКЛЮЧЕНА');
     syncAll();
   };
   try { migrateAiKeys(); initTransDesk(); } catch (e) { console.error('[TP] TransDesk не запустился', e); }
